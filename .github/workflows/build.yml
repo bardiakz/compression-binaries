@@ -1,0 +1,400 @@
+name: Build Compression Binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      brotli_tag:
+        description: 'Brotli git tag'
+        default: 'v1.2.1'
+        type: string
+      lz4_tag:
+        description: 'LZ4 git tag (keep v1.9.4 for es_compression ABI)'
+        default: 'v1.9.4'
+        type: string
+      zstd_tag:
+        description: 'Zstd git tag'
+        default: 'v1.6.0'
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NDK_VERSION: '29.0.13599879'
+
+jobs:
+  build-linux:
+    name: Linux (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc binutils git
+
+      - name: Checkout codec sources
+        env:
+          BROTLI_TAG: ${{ inputs.brotli_tag || 'v1.2.1' }}
+          LZ4_TAG: ${{ inputs.lz4_tag || 'v1.9.4' }}
+          ZSTD_TAG: ${{ inputs.zstd_tag || 'v1.6.0' }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$BROTLI_TAG" https://github.com/google/brotli.git brotli
+          git clone --depth 1 --branch "$LZ4_TAG" https://github.com/lz4/lz4.git lz4
+          git clone --depth 1 --branch "$ZSTD_TAG" https://github.com/facebook/zstd.git zstd
+
+      - name: Build esbrotli, eslz4, eszstd
+        run: |
+          set -euo pipefail
+          OUT="out/linux/${{ matrix.arch }}"
+          mkdir -p "$OUT"
+
+          HARDEN_CFLAGS="-O3 -fPIC -D_FORTIFY_SOURCE=2 -fstack-protector-strong"
+          HARDEN_LDFLAGS="-Wl,-Bsymbolic -Wl,-z,relro,-z,now"
+
+          # Brotli (single combined .so to prevent GTK/FreeType symbol preemption)
+          cmake -S brotli -B build-brotli -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_C_FLAGS="$HARDEN_CFLAGS" \
+            -DBROTLI_DISABLE_TESTS=ON
+          cmake --build build-brotli -j"$(nproc)" --target brotlienc brotlidec brotlicommon
+          cc -shared $HARDEN_LDFLAGS -Wl,--whole-archive \
+            $(find build-brotli -maxdepth 2 -name 'libbrotli*.a') \
+            -Wl,--no-whole-archive -lm -o "$OUT/esbrotli-linux64.so"
+          strip --strip-unneeded "$OUT/esbrotli-linux64.so"
+
+          # LZ4
+          cc $HARDEN_CFLAGS -shared -std=c99 -Ilz4/lib \
+            lz4/lib/lz4.c lz4/lib/lz4hc.c lz4/lib/lz4frame.c lz4/lib/xxhash.c \
+            $HARDEN_LDFLAGS -o "$OUT/eslz4-linux64.so"
+          strip --strip-unneeded "$OUT/eslz4-linux64.so"
+
+          # Zstd
+          cmake -S zstd/build/cmake -B build-zstd -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="$HARDEN_CFLAGS" \
+            -DZSTD_BUILD_SHARED=ON \
+            -DZSTD_BUILD_STATIC=OFF \
+            -DZSTD_BUILD_PROGRAMS=OFF \
+            -DZSTD_BUILD_TESTS=OFF \
+            -DZSTD_MULTITHREAD_SUPPORT=ON \
+            -DCMAKE_SHARED_LINKER_FLAGS="$HARDEN_LDFLAGS"
+          cmake --build build-zstd -j"$(nproc)"
+          install -Dm755 "$(readlink -f "$(find build-zstd -name 'libzstd.so' | head -n 1)")" "$OUT/eszstd-linux64.so"
+          strip --strip-unneeded "$OUT/eszstd-linux64.so"
+
+          file "$OUT"/*.so
+          readelf -d "$OUT"/*.so | grep -E "File:|NEEDED|SYMBOLIC"
+
+      - name: Upload Linux ${{ matrix.arch }} artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: compression-linux-${{ matrix.arch }}
+          path: out/linux/${{ matrix.arch }}/*.so
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install build tools
+        run: brew install ninja
+
+      - name: Checkout codec sources
+        env:
+          BROTLI_TAG: ${{ inputs.brotli_tag || 'v1.2.1' }}
+          LZ4_TAG: ${{ inputs.lz4_tag || 'v1.9.4' }}
+          ZSTD_TAG: ${{ inputs.zstd_tag || 'v1.6.0' }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$BROTLI_TAG" https://github.com/google/brotli.git brotli
+          git clone --depth 1 --branch "$LZ4_TAG" https://github.com/lz4/lz4.git lz4
+          git clone --depth 1 --branch "$ZSTD_TAG" https://github.com/facebook/zstd.git zstd
+
+      - name: Build esbrotli, eslz4, eszstd
+        run: |
+          set -euo pipefail
+          MAC_ARCH="${{ matrix.arch }}"
+          OUT="out/macos/${MAC_ARCH}"
+          mkdir -p "$OUT"
+
+          # Brotli
+          cmake -S brotli -B build-brotli -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="$MAC_ARCH" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBROTLI_DISABLE_TESTS=ON
+          cmake --build build-brotli -j"$(sysctl -n hw.ncpu)" --target brotlienc brotlidec brotlicommon
+          cc -arch "$MAC_ARCH" -shared -Wl,-all_load \
+            $(find build-brotli -maxdepth 2 -name 'libbrotli*.a') \
+            -lm -install_name @rpath/esbrotli-mac64.dylib -o "$OUT/esbrotli-mac64.dylib"
+
+          # LZ4
+          cc -arch "$MAC_ARCH" -O3 -fPIC -shared -std=c99 -Ilz4/lib \
+            lz4/lib/lz4.c lz4/lib/lz4hc.c lz4/lib/lz4frame.c lz4/lib/xxhash.c \
+            -install_name @rpath/eslz4-mac64.dylib -o "$OUT/eslz4-mac64.dylib"
+
+          # Zstd
+          cmake -S zstd/build/cmake -B build-zstd -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="$MAC_ARCH" \
+            -DZSTD_BUILD_SHARED=ON \
+            -DZSTD_BUILD_STATIC=OFF \
+            -DZSTD_BUILD_PROGRAMS=OFF \
+            -DZSTD_BUILD_TESTS=OFF \
+            -DZSTD_MULTITHREAD_SUPPORT=ON
+          cmake --build build-zstd -j"$(sysctl -n hw.ncpu)"
+          cp -L "$(find build-zstd -name 'libzstd.dylib' | head -n 1)" "$OUT/eszstd-mac64.dylib"
+          install_name_tool -id @rpath/eszstd-mac64.dylib "$OUT/eszstd-mac64.dylib"
+
+          file "$OUT"/*.dylib
+
+      - name: Upload macOS ${{ matrix.arch }} artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: compression-macos-${{ matrix.arch }}
+          path: out/macos/${{ matrix.arch }}/*.dylib
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Checkout codec sources
+        env:
+          BROTLI_TAG: ${{ inputs.brotli_tag || 'v1.2.1' }}
+          LZ4_TAG: ${{ inputs.lz4_tag || 'v1.9.4' }}
+          ZSTD_TAG: ${{ inputs.zstd_tag || 'v1.6.0' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$BROTLI_TAG" https://github.com/google/brotli.git brotli
+          git clone --depth 1 --branch "$LZ4_TAG" https://github.com/lz4/lz4.git lz4
+          git clone --depth 1 --branch "$ZSTD_TAG" https://github.com/facebook/zstd.git zstd
+
+      - name: Build esbrotli, eslz4, eszstd
+        shell: cmd
+        run: |
+          mkdir out\windows\x86_64
+
+          REM Brotli (static CRT /MT, combined DLL with shared export symbols)
+          cl /O2 /MT /LD /DBROTLI_SHARED_COMPILATION /DBROTLICOMMON_SHARED_COMPILATION /DBROTLIDEC_SHARED_COMPILATION /DBROTLIENC_SHARED_COMPILATION /Ibrotli\c\include brotli\c\common\*.c brotli\c\dec\*.c brotli\c\enc\*.c /Fe:out\windows\x86_64\esbrotli-win64.dll /link /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA || exit /b 1
+
+          REM LZ4
+          cl /O2 /MT /LD /DLZ4_DLL_EXPORT=1 /Ilz4\lib lz4\lib\lz4.c lz4\lib\lz4hc.c lz4\lib\lz4frame.c lz4\lib\xxhash.c /Fe:out\windows\x86_64\eslz4-win64.dll /link /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA || exit /b 1
+
+          REM Zstd
+          cmake -S zstd\build\cmake -B build-zstd -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DZSTD_BUILD_SHARED=ON -DZSTD_BUILD_STATIC=OFF -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_TESTS=OFF -DZSTD_MULTITHREAD_SUPPORT=ON || exit /b 1
+          cmake --build build-zstd || exit /b 1
+          copy /Y build-zstd\lib\zstd.dll out\windows\x86_64\eszstd-win64.dll || exit /b 1
+
+          del /Q *.obj *.exp *.lib 2>nul
+
+      - name: Upload Windows x86_64 artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: compression-windows-x86_64
+          path: out/windows/x86_64/*.dll
+          if-no-files-found: error
+
+  build-android:
+    name: Android (${{ matrix.abi }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            bits: 64
+          - abi: armeabi-v7a
+            bits: 32
+          - abi: x86_64
+            bits: 64
+          - abi: x86
+            bits: 32
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Install build tools & NDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build git
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;${NDK_VERSION}"
+
+      - name: Checkout codec sources
+        env:
+          BROTLI_TAG: ${{ inputs.brotli_tag || 'v1.2.1' }}
+          LZ4_TAG: ${{ inputs.lz4_tag || 'v1.9.4' }}
+          ZSTD_TAG: ${{ inputs.zstd_tag || 'v1.6.0' }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$BROTLI_TAG" https://github.com/google/brotli.git brotli
+          git clone --depth 1 --branch "$LZ4_TAG" https://github.com/lz4/lz4.git lz4
+          git clone --depth 1 --branch "$ZSTD_TAG" https://github.com/facebook/zstd.git zstd
+
+      - name: Build 16 KB page-aligned Android shared libraries
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_DIR="$SDK_ROOT/ndk/${NDK_VERSION}"
+          TOOLCHAIN="$NDK_DIR/build/cmake/android.toolchain.cmake"
+          STRIP_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          READELF_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+
+          ABI="${{ matrix.abi }}"
+          BITS="${{ matrix.bits }}"
+          OUT="out/android/${ABI}"
+          mkdir -p "$OUT"
+
+          LINK_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+
+          case "$ABI" in
+            arm64-v8a)   CLANG_TARGET="aarch64-linux-android24" ;;
+            armeabi-v7a) CLANG_TARGET="armv7a-linux-androideabi24" ;;
+            x86_64)      CLANG_TARGET="x86_64-linux-android24" ;;
+            x86)         CLANG_TARGET="i686-linux-android24" ;;
+          esac
+          CC_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/${CLANG_TARGET}-clang"
+
+          # 1. Brotli
+          cmake -S brotli -B build-brotli -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+            -DANDROID_ABI="$ABI" \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBROTLI_DISABLE_TESTS=ON
+          cmake --build build-brotli -j"$(nproc)" --target brotlienc brotlidec brotlicommon
+          "$CC_BIN" -O3 -shared $LINK_FLAGS -Wl,--whole-archive \
+            $(find build-brotli -maxdepth 2 -name 'libbrotli*.a') \
+            -Wl,--no-whole-archive -lm -o "$OUT/libesbrotli-android${BITS}.so"
+          "$STRIP_BIN" --strip-unneeded "$OUT/libesbrotli-android${BITS}.so"
+
+          # 2. LZ4
+          "$CC_BIN" -O3 -fPIC -shared -std=c99 -Ilz4/lib \
+            lz4/lib/lz4.c lz4/lib/lz4hc.c lz4/lib/lz4frame.c lz4/lib/xxhash.c \
+            $LINK_FLAGS -o "$OUT/libeslz4-android${BITS}.so"
+          "$STRIP_BIN" --strip-unneeded "$OUT/libeslz4-android${BITS}.so"
+
+          # 3. Zstd
+          cmake -S zstd/build/cmake -B build-zstd -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+            -DANDROID_ABI="$ABI" \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DZSTD_BUILD_SHARED=ON \
+            -DZSTD_BUILD_STATIC=OFF \
+            -DZSTD_BUILD_PROGRAMS=OFF \
+            -DZSTD_BUILD_TESTS=OFF \
+            -DCMAKE_SHARED_LINKER_FLAGS="$LINK_FLAGS"
+          cmake --build build-zstd -j"$(nproc)"
+          install -Dm755 "$(readlink -f "$(find build-zstd -name 'libzstd.so' | head -n 1)")" "$OUT/libeszstd-android${BITS}.so"
+          "$STRIP_BIN" --strip-unneeded "$OUT/libeszstd-android${BITS}.so"
+
+          "$READELF_BIN" -lW "$OUT"/*.so | grep -E "File:|LOAD"
+
+      - name: Upload Android ${{ matrix.abi }} artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: compression-android-${{ matrix.abi }}
+          path: out/android/${{ matrix.abi }}/*.so
+          if-no-files-found: error
+
+  release:
+    name: Package Release
+    needs: [build-linux, build-macos, build-windows, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: staging
+
+      - name: Package combined & per-platform archives
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ROOT="combined/compression-binaries-${TAG}"
+          mkdir -p \
+            "$ROOT/linux/x86_64" \
+            "$ROOT/linux/aarch64" \
+            "$ROOT/macos/arm64" \
+            "$ROOT/macos/x86_64" \
+            "$ROOT/windows/x86_64" \
+            "$ROOT/android/arm64-v8a" \
+            "$ROOT/android/armeabi-v7a" \
+            "$ROOT/android/x86_64" \
+            "$ROOT/android/x86"
+
+          cp staging/compression-linux-x86_64/*.so "$ROOT/linux/x86_64/"
+          cp staging/compression-linux-aarch64/*.so "$ROOT/linux/aarch64/"
+          cp staging/compression-macos-arm64/*.dylib "$ROOT/macos/arm64/"
+          cp staging/compression-macos-x86_64/*.dylib "$ROOT/macos/x86_64/"
+          cp staging/compression-windows-x86_64/*.dll "$ROOT/windows/x86_64/"
+          cp staging/compression-android-arm64-v8a/*.so "$ROOT/android/arm64-v8a/"
+          cp staging/compression-android-armeabi-v7a/*.so "$ROOT/android/armeabi-v7a/"
+          cp staging/compression-android-x86_64/*.so "$ROOT/android/x86_64/"
+          cp staging/compression-android-x86/*.so "$ROOT/android/x86/"
+          cp README.md "$ROOT/README.txt"
+
+          mkdir -p release-assets
+          tar -czf "release-assets/compression-binaries-${TAG}-all-platforms.tar.gz" -C combined "compression-binaries-${TAG}"
+          tar -czf "release-assets/compression-binaries-${TAG}-linux-x86_64.tar.gz" -C "$ROOT/linux/x86_64" .
+          tar -czf "release-assets/compression-binaries-${TAG}-linux-aarch64.tar.gz" -C "$ROOT/linux/aarch64" .
+          tar -czf "release-assets/compression-binaries-${TAG}-macos-arm64.tar.gz" -C "$ROOT/macos/arm64" .
+          tar -czf "release-assets/compression-binaries-${TAG}-macos-x86_64.tar.gz" -C "$ROOT/macos/x86_64" .
+          tar -czf "release-assets/compression-binaries-${TAG}-windows-x86_64.tar.gz" -C "$ROOT/windows/x86_64" .
+          tar -czf "release-assets/compression-binaries-${TAG}-android.tar.gz" -C "$ROOT/android" .
+
+          cd release-assets
+          sha256sum *.tar.gz > "compression-binaries-${TAG}-SHA256SUMS.txt"
+          ls -lh
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          files: release-assets/*
+          draft: true
+          generate_release_notes: true
