@@ -205,20 +205,23 @@ jobs:
       - name: Build esbrotli, eslz4, eszstd
         shell: cmd
         run: |
-          mkdir out\windows\x86_64
+          mkdir out\windows\x86_64 obj\common obj\dec obj\enc
 
-          REM Brotli (static CRT /MT, combined DLL with shared export symbols)
-          cl /O2 /MT /LD /DBROTLI_SHARED_COMPILATION /DBROTLICOMMON_SHARED_COMPILATION /DBROTLIDEC_SHARED_COMPILATION /DBROTLIENC_SHARED_COMPILATION /Ibrotli\c\include brotli\c\common\*.c brotli\c\dec\*.c brotli\c\enc\*.c /Fe:out\windows\x86_64\esbrotli-win64.dll /link /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA || exit /b 1
+          REM Brotli (separate /Fo dirs prevent dec\static_init.c and enc\static_init.c from overwriting each other)
+          cl /nologo /c /O2 /MT /DBROTLI_SHARED_COMPILATION /DBROTLICOMMON_SHARED_COMPILATION /DBROTLIDEC_SHARED_COMPILATION /DBROTLIENC_SHARED_COMPILATION /Ibrotli\c\include /Foobj\common\ brotli\c\common\*.c || exit /b 1
+          cl /nologo /c /O2 /MT /DBROTLI_SHARED_COMPILATION /DBROTLICOMMON_SHARED_COMPILATION /DBROTLIDEC_SHARED_COMPILATION /DBROTLIENC_SHARED_COMPILATION /Ibrotli\c\include /Foobj\dec\ brotli\c\dec\*.c || exit /b 1
+          cl /nologo /c /O2 /MT /DBROTLI_SHARED_COMPILATION /DBROTLICOMMON_SHARED_COMPILATION /DBROTLIDEC_SHARED_COMPILATION /DBROTLIENC_SHARED_COMPILATION /Ibrotli\c\include /Foobj\enc\ brotli\c\enc\*.c || exit /b 1
+          link /nologo /DLL /OUT:out\windows\x86_64\esbrotli-win64.dll /IMPLIB:out\windows\x86_64\esbrotli-win64.lib /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA obj\common\*.obj obj\dec\*.obj obj\enc\*.obj || exit /b 1
 
           REM LZ4
-          cl /O2 /MT /LD /DLZ4_DLL_EXPORT=1 /Ilz4\lib lz4\lib\lz4.c lz4\lib\lz4hc.c lz4\lib\lz4frame.c lz4\lib\xxhash.c /Fe:out\windows\x86_64\eslz4-win64.dll /link /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA || exit /b 1
+          cl /nologo /O2 /MT /LD /DLZ4_DLL_EXPORT=1 /Ilz4\lib lz4\lib\lz4.c lz4\lib\lz4hc.c lz4\lib\lz4frame.c lz4\lib\xxhash.c /Fe:out\windows\x86_64\eslz4-win64.dll /link /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA || exit /b 1
 
           REM Zstd
           cmake -S zstd\build\cmake -B build-zstd -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DZSTD_BUILD_SHARED=ON -DZSTD_BUILD_STATIC=OFF -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_TESTS=OFF -DZSTD_MULTITHREAD_SUPPORT=ON || exit /b 1
           cmake --build build-zstd || exit /b 1
           copy /Y build-zstd\lib\zstd.dll out\windows\x86_64\eszstd-win64.dll || exit /b 1
 
-          del /Q *.obj *.exp *.lib 2>nul
+          del /Q *.obj *.exp *.lib out\windows\x86_64\*.exp out\windows\x86_64\*.lib 2>nul
 
       - name: Upload Windows x86_64 artifact
         uses: actions/upload-artifact@v7
